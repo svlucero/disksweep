@@ -28,7 +28,9 @@ View (SwiftUI)
 - **DiskScanner** (`Scanner/DiskScanner.swift`) — an `actor` that walks the
   selected mounted volume to depth 2 using `FileManager` and URL resource
   values, off the main thread. Returns `[DiskItem]` sorted by size descending
-  and reports progress (0.0–1.0). Unreadable folders are skipped while the scan
+  and reports progress (0.0–1.0). Each top-level subtree is measured once;
+  directory totals are cached for lazy navigation and renewed on each scan.
+  Unreadable folders are skipped while the scan
   continues through other readable folders.
 - **DiskSweepViewModel** (`ViewModels/DiskSweepViewModel.swift`) — a
   `@MainActor ObservableObject` that owns the scanner, publishes `allItems`,

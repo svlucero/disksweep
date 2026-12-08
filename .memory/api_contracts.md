@@ -4,7 +4,10 @@ DiskSweep has no network API, command-line API, or external service integration.
 
 - `DiskVolume.mounted(using:)` lists browsable mounted volumes with stable path identifiers; the disk picker remains available before scanning.
 - `DiskScanner.scan(progress:) -> [DiskItem]` scans the configured volume root to depth two, reports progress in `0.0...1.0`, skips nested mount points and unreadable folders, and returns size-sorted results.
-- `DiskScanner.children(of:) -> [DiskEntry]` lists readable immediate children and their sizes; inaccessible folders or entries are omitted.
+- `DiskScanner.children(of:) -> [DiskEntry]` lists readable immediate children sorted by size, reusing cached directory totals. Missing totals are measured lazily; unreadable directories, symbolic links, and nested mounts are omitted. Cached directory totals are a snapshot until the next scan; file metadata is read when listing children.
+- `DiskSweepViewModel.toggleExpand(_:)` publishes the complete child listing, reuses loaded nodes, prevents duplicate in-flight loads, and discards results for obsolete nodes or volumes. `visibleNodes` applies the inclusive size threshold at every level.
+- `DiskScanner.scan(progress:)` clears its directory-size cache before measuring. `invalidateSizes(afterDeleting:)` evicts the deleted subtree and its ancestor totals, preserving unrelated cached sizes.
+- `DiskSweepViewModel.deleteSelected()` is async: successful deletions update loaded ancestor sizes and scan snapshots, then await scanner cache invalidation. The confirmation UI launches it in a task.
 - `DiskSweepViewModel.scan()` starts immediately without a permission dialog. The UI displays readable results and continues past folders the current user cannot read.
 - Deletion permanently removes selected items via `FileManager.removeItem(at:)`; the UI must confirm first, and failures remain visible.
 - Disk capacity uses the selected mounted volume's total and available capacity and is shown independently of scan results.

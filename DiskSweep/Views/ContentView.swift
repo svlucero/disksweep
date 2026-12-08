@@ -24,7 +24,7 @@ struct ContentView: View {
         .alert("Delete items?", isPresented: $showDeleteConfirm) {
             Button("Cancel", role: .cancel) {}
             Button("Delete", role: .destructive) {
-                viewModel.deleteSelected()
+                Task { await viewModel.deleteSelected() }
             }
         } message: {
             Text(deleteMessage)

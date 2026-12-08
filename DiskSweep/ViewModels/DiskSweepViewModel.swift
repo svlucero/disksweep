@@ -189,9 +189,11 @@ final class DiskSweepViewModel: ObservableObject {
         scanState = .scanning
         scanProgress = 0.0
 
-        let results = await scanner.scan { [weak self] value in
+        let scanningScanner = scanner
+        let results = await scanningScanner.scan { [weak self] value in
             Task { @MainActor in self?.scanProgress = value }
         }
+        guard scanner === scanningScanner else { return }
         allItems = results
         scanProgress = 1.0
         scanState = .done
@@ -207,11 +209,13 @@ final class DiskSweepViewModel: ObservableObject {
         guard node.isDirectory else { return }
         node.isExpanded.toggle()
         revision += 1
-        guard node.isExpanded, node.children == nil else { return }
+        guard node.isExpanded, node.children == nil, !node.isLoading else { return }
 
         node.isLoading = true
         revision += 1
-        let entries = await scanner.children(of: node.url)
+        let loadingScanner = scanner
+        let entries = await loadingScanner.children(of: node.url)
+        guard scanner === loadingScanner, nodesByID[node.id] === node else { return }
         let children = entries.map { FileNode(entry: $0, depth: node.depth + 1) }
         for child in children { nodesByID[child.id] = child }
         node.children = children
@@ -222,12 +226,15 @@ final class DiskSweepViewModel: ObservableObject {
     // MARK: - Deletion
 
     /// Hard-deletes selected nodes after the UI confirms the action.
-    func deleteSelected() {
+    func deleteSelected() async {
+        let deletingScanner = scanner
         for node in effectiveSelection {
             do {
                 try fileManager.removeItem(at: node.url)
+                updateAncestorSizes(afterRemoving: node)
                 removeNodeFromTree(node)
                 purge(node)
+                await deletingScanner.invalidateSizes(afterDeleting: node.url)
             } catch {
                 deleteError = "Could not delete \(node.name): \(error.localizedDescription)"
             }
@@ -282,9 +289,29 @@ final class DiskSweepViewModel: ObservableObject {
 
     /// True when `a` lives inside the directory `b`.
     private func isDescendant(_ a: URL, of b: URL) -> Bool {
-        let aPath = a.standardizedFileURL.path
-        let bPath = b.standardizedFileURL.path
+        // Keep filesystem-provided paths stable even after an entry is deleted.
+        let aPath = a.path
+        let bPath = b.path
         return aPath.hasPrefix(bPath + "/")
+    }
+
+    /// Keeps loaded rows and threshold-filtered scan snapshots consistent after deletion.
+    private func updateAncestorSizes(afterRemoving removed: FileNode) {
+        for ancestor in nodesByID.values where isDescendant(removed.url, of: ancestor.url) {
+            ancestor.size = max(0, ancestor.size - removed.size)
+        }
+        for node in nodesByID.values {
+            node.children?.sort { $0.size > $1.size }
+        }
+        rootNodes.sort { $0.size > $1.size }
+        allItems = allItems.map { item in
+            guard isDescendant(removed.url, of: item.url) else { return item }
+            return DiskItem(
+                id: item.id, url: item.url, name: item.name,
+                parentLabel: item.parentLabel, size: max(0, item.size - removed.size),
+                isSelected: item.isSelected
+            )
+        }.sorted { $0.size > $1.size }
     }
 
     /// Removes a node from the tree and every matching scanned descendant.
@@ -295,9 +322,9 @@ final class DiskSweepViewModel: ObservableObject {
             _ = removeFromChildren(of: rootNodes, target: target)
         }
 
-        let targetPath = target.url.standardizedFileURL.path
+        let targetPath = target.url.path
         allItems.removeAll { item in
-            let itemPath = item.url.standardizedFileURL.path
+            let itemPath = item.url.path
             return itemPath == targetPath || itemPath.hasPrefix(targetPath + "/")
         }
     }

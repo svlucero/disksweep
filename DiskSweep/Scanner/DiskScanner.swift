@@ -11,6 +11,10 @@ actor DiskScanner {
     private let fileManager: FileManager
     nonisolated let rootURL: URL
     private let mountedVolumePaths: Set<String>
+    /// Directory totals from the latest scan; file entries are not retained.
+    private var directorySizes: [String: Int64] = [:]
+    /// Lifetime recursive traversal count for performance diagnostics.
+    private(set) var directoryTraversalCount = 0
 
     init(
         fileManager: FileManager = .default,
@@ -28,6 +32,7 @@ actor DiskScanner {
     /// - Parameter progress: Called on the actor with a value in `0.0...1.0` as
     ///   the scan advances. Useful for driving a progress bar.
     func scan(progress: (@Sendable (Double) -> Void)? = nil) -> [DiskItem] {
+        directorySizes.removeAll(keepingCapacity: true)
         // Collect the top-level directories first so we can report meaningful
         // progress as each one is fully measured.
         let topLevel = directories(in: rootURL)
@@ -53,7 +58,7 @@ actor DiskScanner {
     func children(of url: URL) -> [DiskEntry] {
         guard let contents = try? fileManager.contentsOfDirectory(
             at: url,
-            includingPropertiesForKeys: [.isDirectoryKey],
+            includingPropertiesForKeys: [.isDirectoryKey, .isSymbolicLinkKey, .totalFileAllocatedSizeKey, .totalFileSizeKey, .fileSizeKey],
             options: []
         ) else {
             return []
@@ -62,8 +67,16 @@ actor DiskScanner {
         var entries: [DiskEntry] = []
         for child in contents {
             guard !isNestedMountPoint(child) else { continue }
-            let isDir = (try? child.resourceValues(forKeys: [.isDirectoryKey]))?.isDirectory == true
-            let size = isDir ? (directorySize(at: child) ?? 0) : fileSize(at: child)
+            guard let values = try? child.resourceValues(forKeys: [.isDirectoryKey, .isSymbolicLinkKey]) else { continue }
+            guard values.isSymbolicLink != true else { continue }
+            let isDir = values.isDirectory == true
+            let size: Int64
+            if isDir {
+                guard let measured = directorySize(at: child) else { continue }
+                size = measured
+            } else {
+                size = fileSize(at: child)
+            }
             entries.append(
                 DiskEntry(
                     url: child,
@@ -74,6 +87,16 @@ actor DiskScanner {
             )
         }
         return entries.sorted { $0.size > $1.size }
+    }
+
+    /// Drops deleted subtrees and ancestor totals, preserving unrelated cached sizes.
+    func invalidateSizes(afterDeleting url: URL) {
+        // Resolve existing ancestors consistently even after the target is gone.
+        let path = url.resolvingSymlinksInPath().path
+        directorySizes = directorySizes.filter { cachedPath, _ in
+            cachedPath != path && !cachedPath.hasPrefix(path + "/")
+                && !path.hasPrefix(cachedPath == "/" ? "/" : cachedPath + "/")
+        }
     }
 
     // MARK: - Private
@@ -109,7 +132,7 @@ actor DiskScanner {
     private func directories(in url: URL) -> [URL] {
         guard let contents = try? fileManager.contentsOfDirectory(
             at: url,
-            includingPropertiesForKeys: [.isDirectoryKey],
+            includingPropertiesForKeys: [.isDirectoryKey, .isSymbolicLinkKey],
             options: []
         ) else {
             return []
@@ -117,8 +140,8 @@ actor DiskScanner {
 
         return contents.filter { child in
             guard !isNestedMountPoint(child) else { return false }
-            let values = try? child.resourceValues(forKeys: [.isDirectoryKey])
-            return values?.isDirectory == true
+            let values = try? child.resourceValues(forKeys: [.isDirectoryKey, .isSymbolicLinkKey])
+            return values?.isDirectory == true && values?.isSymbolicLink != true
         }
     }
 
@@ -136,31 +159,57 @@ actor DiskScanner {
         )
     }
 
-    /// Sums the `.totalFileAllocatedSize` (falling back to `.totalFileSize`) of
-    /// every file under `url`. Returns `nil` if the directory can't be
-    /// enumerated at all.
+    /// Measures an entire subtree once, finalizing directory totals as the
+    /// enumerator leaves each directory. Memory grows with directories, not files.
     private func directorySize(at url: URL) -> Int64? {
-        let keys: [URLResourceKey] = [.totalFileSizeKey, .totalFileAllocatedSizeKey, .isRegularFileKey]
-        guard let enumerator = fileManager.enumerator(
-            at: url,
-            includingPropertiesForKeys: keys,
-            options: [],
-            errorHandler: { _, _ in true } // skip individual errors, keep going
-        ) else {
-            return nil
+        let rootPath = url.resolvingSymlinksInPath().path
+        if let cached = directorySizes[rootPath] { return cached }
+
+        let keys: Set<URLResourceKey> = [
+            .totalFileSizeKey, .totalFileAllocatedSizeKey, .isRegularFileKey,
+            .isDirectoryKey, .isSymbolicLinkKey
+        ]
+        guard fileManager.isReadableFile(atPath: rootPath),
+              let enumerator = fileManager.enumerator(
+                at: url,
+                includingPropertiesForKeys: Array(keys),
+                options: [],
+                errorHandler: { _, _ in true }
+              ) else { return nil }
+
+        directoryTraversalCount += 1
+        // Foundation enumerates depth-first. Fold completed directories into
+        // their parent rather than revisiting descendants for every ancestor.
+        var stack: [(path: String, size: Int64)] = [(rootPath, 0)]
+        func finishDirectory() {
+            let completed = stack.removeLast()
+            directorySizes[completed.path] = completed.size
+            if !stack.isEmpty { stack[stack.count - 1].size += completed.size }
         }
 
-        var total: Int64 = 0
-        for case let fileURL as URL in enumerator {
-            guard let values = try? fileURL.resourceValues(forKeys: Set(keys)),
-                  values.isRegularFile == true else {
-                if isNestedMountPoint(fileURL) { enumerator.skipDescendants() }
+        for case let entry as URL in enumerator {
+            while stack.count > enumerator.level {
+                finishDirectory()
+            }
+            guard let values = try? entry.resourceValues(forKeys: keys) else {
+                enumerator.skipDescendants()
                 continue
             }
-            let size = values.totalFileAllocatedSize ?? values.totalFileSize ?? 0
-            total += Int64(size)
+            if values.isSymbolicLink == true {
+                enumerator.skipDescendants()
+            } else if values.isDirectory == true {
+                guard !isNestedMountPoint(entry),
+                      fileManager.isReadableFile(atPath: entry.path) else {
+                    enumerator.skipDescendants()
+                    continue
+                }
+                stack.append((entry.resolvingSymlinksInPath().path, 0))
+            } else if values.isRegularFile == true {
+                stack[stack.count - 1].size += Int64(values.totalFileAllocatedSize ?? values.totalFileSize ?? 0)
+            }
         }
-        return total
+        while !stack.isEmpty { finishDirectory() }
+        return directorySizes[rootPath]
     }
 
     /// Prevents a scan of one volume from traversing another volume mounted below it.
